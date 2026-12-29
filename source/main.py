@@ -2,13 +2,12 @@ import asyncio
 import logging
 import sqlite3
 import os
-import random
 import re
 import json
 import time
 import unicodedata
 import html
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 from decimal import Decimal, ROUND_DOWN
 from datetime import datetime, timedelta
 from typing import Optional
@@ -29,7 +28,6 @@ from aiogram.fsm.storage.memory import MemoryStorage
 
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
-from telethon.tl.types import MessageActionGiftStars, MessageService
 
 # ==================== НАСТРОЙКИ ====================
 BOT_TOKEN = os.getenv("BOT_TOKEN") or '9106492375:AAEM6PmK5uKgCW8CaqLg8yRDQiwc_DDqh90'
@@ -58,12 +56,15 @@ LINK_COOLDOWN_SECONDS = 300
 LINK_EXPIRE_SECONDS = 5 * 3600  # 5 часов
 
 CRYPTO_BOT_TOKEN = "633186:AAoDGrosq0gKZkut7gjiNhCZNcDmM0n6Gn8"
-STARS_BOT_URL = "https://t.me/psinastarsbot?start=polag"
+STARS_BOT_URL = "https://t.me/Gpsstarstbot"
+STARS_PROVIDER_BOT = "gpsstarstbot"
+# Имя именно того бота, который отправляет уведомление владельцу.
+STARS_NOTICE_BOT = os.getenv("STARS_NOTICE_BOT", "Gpsstarstbot").strip().lstrip("@")
 
-# Telethon — аккаунт, на который приходят подарки
+# Telethon — аккаунт, на который приходят уведомления о покупках
 API_ID = 38260201
 API_HASH = "5a56d7dcb4a2cf12951765b478029fed"
-SESSION_STRING = "1BVtsOI4Buxdq40O6CfIdVPmWkq2zLjnte-ng5U2WIx-vyGlslAS1hJ4ZIoGSS2-jBv3vXC-nM_IGjunjIBHUAUTrDGwyNTJBphGec4Dc--BGnCEpQQZIhf0xmdc2qGmn25310RWD1RcdVyTrXuuiPx620dvnV4Sfse5DSDTFgaWTQufv8cnRFpnIC9xx9ZV6QrmGLMzCTJaD8UOPjflvx-IoGwzBXU9KceY7ZXO9gYFeuktvwai3q6eNhC8oDiQMftz4q2QVa6wICMJ531peU2Xv4XyXzy2BRrappzltMvEZJtxhoA7T4JImMr_wpfjsBusictAc88p6e3xeN0ZOWjmEMah-uFE="
+SESSION_STRING = "1ApWapzMBu6O0VXkiAW11MhtH8ncazofhnFyCY8nea7hKO0-pNmjJVCLURXAkbzGfbaTuxzGm-6th3nV5j2LlpLPFjTTRIJCg0SUs3FJznEIe5X8vnGryrczFsf11pD_8g443zFDCNZHOfJBNiAKFgfns6I2pbhm9l8SHLGHPHImSEhMYsFQZnhY_DA5NpOVJ2m-KB5uGeZESA9vlt4n3h6tfgcOuFrqp_3UKoz1hLxDMZgjR0nxDszLeEsiuAPBlZX04tpSFFMAEV30f0R7080bq5kgFUtTsjjI2ld298k57biD616cF7t3ttwBmIXk-ZGTw1se-Naxot2AWfgrMTzWvFB6Fbso="
 
 STAR_PAYMENT_TTL_SECONDS = 600  # 10 минут
 
@@ -869,6 +870,25 @@ class Database:
             );
         """)
 
+        # Старые подарочные заявки остаются в БД, но не подходят под новый протокол.
+        for col, kind in (
+            ("recipient", "TEXT"),
+            ("opened_ts", "INTEGER"),
+            ("deadline_ts", "INTEGER"),
+            ("provider_purchase_id", "TEXT"),
+            ("provider_transaction_id", "TEXT"),
+        ):
+            if not self._column_exists("star_payments", col):
+                self.cursor.execute(f"ALTER TABLE star_payments ADD COLUMN {col} {kind}")
+        self.cursor.executescript("""
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_stars_provider_purchase
+                ON star_payments(provider_purchase_id);
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_stars_provider_transaction
+                ON star_payments(provider_transaction_id);
+            CREATE INDEX IF NOT EXISTS idx_stars_notice_match
+                ON star_payments(user_id, unique_stars, recipient, status, opened_ts, deadline_ts);
+        """)
+
         self.cursor.executescript("""
             CREATE TABLE IF NOT EXISTS review_schedule (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -1131,57 +1151,70 @@ class Database:
         self.conn.commit()
 
     # ---------- Star payments (auto) ----------
-    def create_star_payment(self, user_id: int, tariff_key: str, unique_stars: int, expires_at: datetime, amount_rub: float = 0) -> int:
-        self.cursor.execute(
-            "INSERT INTO star_payments (user_id, tariff_key, unique_stars, amount_rub, status, expires_at) "
-            "VALUES (?, ?, ?, ?, 'PENDING', ?)",
-            (user_id, tariff_key, unique_stars, float(amount_rub or 0), expires_at.isoformat())
-        )
-        self.conn.commit()
-        return self.cursor.lastrowid
+    def create_star_payment(self, user_id: int, tariff_key: str, stars: int, recipient: str,
+                            amount_rub: float = 0) -> dict:
+        now = int(time.time())
+        deadline = now + STAR_PAYMENT_TTL_SECONDS
+        with self.conn:
+            self.cursor.execute("BEGIN IMMEDIATE")
+            self.cursor.execute(
+                "SELECT * FROM star_payments WHERE user_id = ? AND status = 'PENDING' "
+                "AND recipient IS NOT NULL AND deadline_ts > ? ORDER BY id DESC LIMIT 1",
+                (user_id, now),
+            )
+            row = self.cursor.fetchone()
+            if row:
+                return dict(row)
+            self.cursor.execute(
+                "INSERT INTO star_payments (user_id, tariff_key, unique_stars, amount_rub, status, "
+                "expires_at, recipient, opened_ts, deadline_ts) VALUES (?, ?, ?, ?, 'PENDING', ?, ?, ?, ?)",
+                (user_id, tariff_key, stars, float(amount_rub or 0),
+                 datetime.fromtimestamp(deadline).isoformat(), recipient, now, deadline),
+            )
+            payment_id = self.cursor.lastrowid
+            self.cursor.execute("SELECT * FROM star_payments WHERE id = ?", (payment_id,))
+            return dict(self.cursor.fetchone())
 
-    def get_active_star_payment(self, user_id: int) -> Optional[dict]:
-        now = datetime.now().isoformat()
-        self.cursor.execute(
-            "SELECT * FROM star_payments WHERE user_id = ? AND status = 'PENDING' AND expires_at > ? "
-            "ORDER BY id DESC LIMIT 1",
-            (user_id, now)
-        )
-        row = self.cursor.fetchone()
-        return dict(row) if row else None
-
-    def get_star_payment_by_stars(self, unique_stars: int) -> Optional[dict]:
-        now = datetime.now().isoformat()
-        self.cursor.execute(
-            "SELECT * FROM star_payments WHERE unique_stars = ? AND status = 'PENDING' AND expires_at > ? "
-            "ORDER BY id DESC LIMIT 1",
-            (unique_stars, now)
-        )
-        row = self.cursor.fetchone()
-        return dict(row) if row else None
-
-    def is_stars_amount_taken(self, unique_stars: int) -> bool:
-        now = datetime.now().isoformat()
-        self.cursor.execute(
-            "SELECT 1 FROM star_payments WHERE unique_stars = ? AND status = 'PENDING' AND expires_at > ?",
-            (unique_stars, now)
-        )
-        return self.cursor.fetchone() is not None
-
-    def mark_star_payment_paid(self, payment_id: int):
-        self.cursor.execute(
-            "UPDATE star_payments SET status = 'PAID', paid_at = ? WHERE id = ?",
-            (datetime.now().isoformat(), payment_id)
-        )
-        self.conn.commit()
-
-    def get_used_star_amounts(self) -> set[int]:
-        now = datetime.now().isoformat()
-        self.cursor.execute(
-            "SELECT unique_stars FROM star_payments WHERE status = 'PENDING' AND expires_at > ?",
-            (now,)
-        )
-        return {row[0] for row in self.cursor.fetchall()}
+    def claim_star_purchase(self, receipt: dict, received_ts: int) -> Optional[dict]:
+        """Атомарная привязка чека и выдача доступа; один чек — один заказ."""
+        with self.conn:
+            self.cursor.execute("BEGIN IMMEDIATE")
+            self.cursor.execute(
+                "SELECT 1 FROM star_payments WHERE provider_purchase_id = ? OR provider_transaction_id = ?",
+                (receipt["purchase_id"], receipt["transaction_id"]),
+            )
+            if self.cursor.fetchone():
+                return None
+            self.cursor.execute(
+                "SELECT * FROM star_payments WHERE user_id = ? AND unique_stars = ? "
+                "AND recipient = ? AND status = 'PENDING' AND opened_ts <= ? AND deadline_ts > ? "
+                "ORDER BY id DESC LIMIT 1",
+                (receipt["user_id"], receipt["stars"], receipt["recipient"], received_ts, received_ts),
+            )
+            row = self.cursor.fetchone()
+            if not row:
+                return None
+            payment = dict(row)
+            self.cursor.execute(
+                "UPDATE star_payments SET status = 'PAID', paid_at = ?, provider_purchase_id = ?, "
+                "provider_transaction_id = ? WHERE id = ? AND status = 'PENDING'",
+                (datetime.now().isoformat(), receipt["purchase_id"], receipt["transaction_id"], payment["id"]),
+            )
+            if self.cursor.rowcount != 1:
+                return None
+            tariff_key = payment["tariff_key"]
+            keys = [BUNDLE_KEY, *BUNDLE_KEYS] if tariff_key == BUNDLE_KEY else [tariff_key]
+            for key in keys:
+                self.cursor.execute(
+                    "INSERT OR IGNORE INTO user_tariffs (user_id, tariff_key) VALUES (?, ?)",
+                    (payment["user_id"], key),
+                )
+                if key != BUNDLE_KEY:
+                    self.cursor.execute(
+                        "DELETE FROM link_history WHERE user_id = ? AND tariff_key = ?",
+                        (payment["user_id"], key),
+                    )
+            return payment
 
     # ---------- Reviews ----------
     def add_review(self, user_id: int, username: str, text: str, is_anonymous: bool,
@@ -2617,19 +2650,6 @@ async def deliver_message_with_pe(src: Message, chat_id: int, reply_markup=None)
     await bot.send_message(chat_id, html, reply_markup=reply_markup)
 
 
-def generate_unique_stars(base: int) -> int:
-    """Генерирует свободную сумму base+1 ... base+20, если все заняты — идёт дальше"""
-    used = db.get_used_star_amounts()
-    candidates = list(range(base + 1, base + 21))
-    random.shuffle(candidates)
-    for amount in candidates:
-        if amount not in used:
-            return amount
-    amount = base + 21
-    while amount in used:
-        amount += 1
-    return amount
-
 # ==================== HANDLERS ====================
 @router.message(CommandStart())
 async def cmd_start(message: Message):
@@ -3514,32 +3534,37 @@ async def pay_stars(callback: CallbackQuery, state: FSMContext):
 
     user_id = callback.from_user.id
     _partner, _card, _usd, base_stars = priced_tariff(user_id, tariff, data.get("promo_applied"))
-    referral_base_rub = _base_tariff_price_rub(user_id, tariff)
-    stars_user = stars_username_for_user(user_id)
+    stars_user = stars_username_for_user(user_id).strip().lstrip("@")
+    if base_stars <= 0 or not re.fullmatch(r"[A-Za-z0-9_]{5,32}", stars_user):
+        await callback.answer("❌ Оплата звёздами сейчас недоступна.", show_alert=True)
+        return
+
     stars_url = stars_url_for_user(user_id)
+    try:
+        target = urlsplit(stars_url)
+        if target.scheme != "https" or target.netloc.lower() != "t.me" or target.path.strip("/").lower() != STARS_PROVIDER_BOT:
+            stars_url = STARS_BOT_URL
+    except ValueError:
+        stars_url = STARS_BOT_URL
 
-    existing = db.get_active_star_payment(user_id)
-    if existing:
-        unique_stars = existing["unique_stars"]
-    else:
-        unique_stars = generate_unique_stars(base_stars)
-        expires_at = datetime.now() + timedelta(seconds=STAR_PAYMENT_TTL_SECONDS)
-        db.create_star_payment(user_id, tariff_key, unique_stars, expires_at, amount_rub=referral_base_rub)
+    payment = db.create_star_payment(user_id, tariff_key, base_stars, stars_user.lower(),
+                                     amount_rub=_base_tariff_price_rub(user_id, tariff))
+    if (payment["tariff_key"] != tariff_key or payment["unique_stars"] != base_stars
+            or payment["recipient"] != stars_user.lower()):
+        await callback.answer("У вас уже есть активный счёт Stars. Дождитесь окончания его срока.", show_alert=True)
+        return
 
+    remaining = max(1, (payment["deadline_ts"] - int(time.time()) + 59) // 60)
     text = (
         f"⭐ <b>Оплата Telegram Stars</b>\n\n"
-        f"Тариф: <b>{tariff['name']}</b>\n"
-        f"Цена: <code>{base_stars} Stars</code>\n\n"
-        f"➡️ <b>Отправьте ровно: {unique_stars} Stars</b>\n\n"
+        f"Тариф: <b>{html.escape(tariff['name'])}</b>\n"
+        f"Цена: <b>{base_stars} ⭐</b>\n\n"
         f"<blockquote><b>Инструкция:</b>\n"
-        f"1️⃣ Купите звёзды <b>только по кнопке ниже</b> ⬇️\n"
-        f"2️⃣ Подарите <b>ровно {unique_stars}⭐</b> на аккаунт @{stars_user}\n"
-        f"❗️ Не больше и не меньше — иначе оплата не засчитается\n"
-        f"3️⃣ Доступ выдастся <b>автоматически</b> сразу после получения подарка</blockquote>\n\n"
-        f"⚠️ <b>Важно!</b> Если купить звёзды через <b>другой сервис/бота/сайт</b> — "
-        f"подписка <b>НЕ придёт автоматически</b>.\n"
-        f"Работает только покупка по нашей ссылке ниже 👇\n\n"
-        f"⏳ На оплату даётся <b>10 минут</b>"
+        f"1️⃣ Нажмите «Дешёвые звёзды».\n"
+        f"2️⃣ Купите <b>{base_stars} звёзд</b> на аккаунт <b>@{html.escape(stars_user)}</b>.\n"
+        f"3️⃣ После успешной оплаты доступ выдастся автоматически.</blockquote>\n\n"
+        f"⚠️ Покупайте звёзды только через кнопку ниже для автоматического получения доступа.\n\n"
+        f"⏳ На оплату даётся <b>{remaining} мин.</b>"
     )
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [ibtn("Дешёвые Звёзды", "gift", url=stars_url)],
@@ -3547,6 +3572,7 @@ async def pay_stars(callback: CallbackQuery, state: FSMContext):
     ])
     await callback.message.edit_text(text, reply_markup=kb)
     await callback.answer()
+
 
 # ==================== ПРОМОКОДЫ ====================
 @router.callback_query(F.data == "enter_promo")
@@ -5346,144 +5372,106 @@ async def admin_promo_delete_process(message: Message, state: FSMContext):
 async def noop(callback: CallbackQuery):
     await callback.answer()
 
-# ==================== TELETHON: ЛОВИМ ПОДАРКИ ====================
+# ==================== TELETHON: УВЕДОМЛЕНИЯ О ПОКУПКАХ STARS ====================
+def parse_star_purchase(text: str) -> Optional[dict]:
+    """Распознаём только полный успешный чек ожидаемого магазина."""
+    if not text or len(text) > 16000:
+        return None
 
-def _extract_stars(action) -> int:
-    """Универсально достаёт количество звёзд из любого MessageAction.
+    fields = {}
+    labels = {"статус", "бот", "транзакция", "id покупки", "отправитель", "получатель", "товар"}
+    for line in text.splitlines():
+        # Перед названием поля в чеке может стоять emoji.
+        match = re.fullmatch(r"[^\w]*([A-Za-zА-Яа-яЁё ]+):\s*(.*?)\s*", line.strip())
+        if not match:
+            continue
+        name, value = match.group(1).strip().casefold(), match.group(2)
+        if name not in labels:
+            continue
+        if name in fields:
+            return None
+        fields[name] = value
 
-    Поддерживает:
-      - MessageActionGiftStars     -> amount (+ currency XTR)
-      - MessageActionStarGift      -> gift.stars
-      - MessageActionStarGiftUnique -> gift.stars / convert_stars
-      - action.stars (у некоторых типов)
-    """
-    if not action:
-        return 0
-
-    # 1) MessageActionGiftStars — звёзды лежат в amount, валюта XTR
-    amount = getattr(action, "amount", 0) or 0
-    currency = getattr(action, "currency", "") or ""
-    if amount > 0 and currency in ("XTR", "STARS", ""):
-        return int(amount)
-
-    # 2) Прямое поле stars (у части типов)
-    stars = getattr(action, "stars", 0) or 0
-    if stars > 0:
-        return int(stars)
-
-    # 3) MessageActionStarGift / Unique -> gift.stars
-    gift = getattr(action, "gift", None)
-    if gift is not None:
-        gs = getattr(gift, "stars", 0) or 0
-        if gs > 0:
-            return int(gs)
-
-    # 4) Уникальные подарки конвертируются — convert_stars
-    conv = getattr(action, "convert_stars", 0) or 0
-    if conv > 0:
-        return int(conv)
-
-    return 0
+    if fields.keys() != labels or fields["статус"].casefold() != "успешно":
+        return None
+    if fields["бот"].casefold() != "@" + STARS_PROVIDER_BOT:
+        return None
+    sender = re.fullmatch(r"([1-9]\d{0,14})(?:\s+@[A-Za-z0-9_]{5,32})?", fields["отправитель"])
+    recipient = re.fullmatch(r"@([A-Za-z0-9_]{5,32})", fields["получатель"])
+    product = re.fullmatch(r"([1-9]\d{0,8})\s+зв[её]зд(?:а|ы)?", fields["товар"], re.IGNORECASE)
+    purchase_id = fields["id покупки"].lower()
+    transaction_id = fields["транзакция"].upper()
+    if not sender or not recipient or not product:
+        return None
+    if not all(re.fullmatch(r"[A-Za-z0-9_-]{8,128}", value) for value in (purchase_id, transaction_id)):
+        return None
+    return {
+        "user_id": int(sender.group(1)),
+        "recipient": recipient.group(1).lower(),
+        "stars": int(product.group(1)),
+        "purchase_id": purchase_id,
+        "transaction_id": transaction_id,
+    }
 
 
-async def process_gift_stars(stars: int, source: str = ""):
-    """Общая обработка найденного подарка"""
-    if stars <= 0:
+async def _star_notice_peer(client):
+    """Получаем настоящий Telegram ID бота, не доверяем имени в самом тексте."""
+    key = id(client)
+    if key not in _star_notice_peers:
+        peer = await client.get_entity("@" + STARS_NOTICE_BOT)
+        if not getattr(peer, "bot", False):
+            raise ValueError("STARS_NOTICE_BOT должен указывать на Telegram-бота")
+        _star_notice_peers[key] = peer
+    return _star_notice_peers[key]
+
+
+async def process_star_notice(client, message, source: str = ""):
+    if not message or not getattr(message, "date", None):
+        return
+    if getattr(message, "out", False) or getattr(message, "fwd_from", None):
+        return
+    peer = await _star_notice_peer(client)
+    if getattr(message, "sender_id", None) != peer.id or getattr(message, "chat_id", None) != peer.id:
+        return
+    receipt = parse_star_purchase(getattr(message, "raw_text", "") or "")
+    if not receipt:
         return
 
-    logger.info(f"[{source}] Получен подарок на {stars} звёзд")
-
-    payment = db.get_star_payment_by_stars(stars)
+    payment = db.claim_star_purchase(receipt, int(message.date.timestamp()))
     if not payment:
-        logger.info(f"[{source}] Нет активного платежа на {stars} звёзд — игнорируем")
         return
 
-    # Нашли — сразу помечаем, чтобы второй хендлер не обработал повторно
-    db.mark_star_payment_paid(payment["id"])
-    user_id = payment["user_id"]
-    tariff_key = payment["tariff_key"]
+    user_id, tariff_key = payment["user_id"], payment["tariff_key"]
+    stars = receipt["stars"]
+    try:
+        await _award_referral_commission(
+            user_id, f"stars:{payment['id']}", float(payment.get("amount_rub") or 0), tariff_key
+        )
+    except Exception:
+        logger.exception("Не удалось начислить реферальную комиссию Stars по заявке %s", payment["id"])
 
-    db.grant_purchase(user_id, tariff_key)
-    await _award_referral_commission(
-        user_id, f"stars:{payment['id']}",
-        float(payment.get("amount_rub") or 0), tariff_key
-    )
-
-    # Уведомляем пользователя
     await notify_purchase_access(
-        user_id,
-        tariff_key,
-        f"{tg_e('check')} <b>Оплата найдена!</b>\n\nПолучен подарок на <b>{stars} ⭐</b>",
+        user_id, tariff_key,
+        f"{tg_e('check')} <b>Оплата подтверждена!</b>\n\n"
+        f"Зачислено <b>{stars} ⭐</b> на аккаунт <b>@{html.escape(receipt['recipient'])}</b>.",
     )
-    logger.info(f"[{source}] Уведомили пользователя {user_id}")
 
-    # Уведомляем админов
     tariff = db.get_tariff(tariff_key)
-    tariff_name = tariff["name"] if tariff else tariff_key
+    tariff_name = html.escape(str(tariff["name"] if tariff else tariff_key))
     for admin_id in ADMIN_IDS:
         try:
             await bot.send_message(
                 admin_id,
-                f"{tg_e('gift')} <b>Автооплата Stars!</b>\n\n"
+                f"{tg_e('gift')} <b>Оплата Stars подтверждена!</b>\n\n"
                 f"Пользователь: <code>{user_id}</code>\n"
                 f"Тариф: {tariff_name}\n"
                 f"Звёзд: <b>{stars}</b> ⭐\n"
-                f"Источник: {source}"
+                f"Получатель: @{html.escape(receipt['recipient'])}\n"
+                f"ID покупки: <code>{html.escape(receipt['purchase_id'])}</code>"
             )
         except Exception as e:
-            logger.error(f"Не удалось уведомить админа {admin_id}: {e}")
-
-
-@telethon_client.on(events.NewMessage(incoming=True))
-async def on_new_message(event):
-    try:
-        msg = event.message
-        if not msg:
-            return
-
-        action = getattr(msg, "action", None)
-        if action is None:
-            return
-
-        action_type = type(action).__name__
-        stars = _extract_stars(action)
-
-        logger.info(
-            f"[NewMessage] action={action_type} stars={stars} "
-            f"amount={getattr(action, 'amount', None)} "
-            f"currency={getattr(action, 'currency', None)}"
-        )
-
-        if stars > 0:
-            await process_gift_stars(stars, source=f"NewMessage/{action_type}")
-    except Exception as e:
-        logger.error(f"on_new_message error: {e}", exc_info=True)
-
-
-@telethon_client.on(events.Raw)
-async def on_raw(event):
-    """Резервный ловчик через Raw updates."""
-    try:
-        from telethon.tl.types import UpdateNewMessage, UpdateNewChannelMessage
-
-        if not isinstance(event, (UpdateNewMessage, UpdateNewChannelMessage)):
-            return
-
-        msg = getattr(event, "message", None)
-        if not msg:
-            return
-
-        action = getattr(msg, "action", None)
-        if not action:
-            return
-
-        stars = _extract_stars(action)
-        if stars > 0:
-            action_type = type(action).__name__
-            logger.info(f"[Raw] action={action_type} stars={stars}")
-            await process_gift_stars(stars, source=f"Raw/{action_type}")
-    except Exception:
-        pass
+            logger.error("Не удалось уведомить админа %s: %s", admin_id, e)
+    logger.info("[%s] Подтверждена заявка Stars #%s", source, payment["id"])
 
 
 # ==================== ФОНОВАЯ ПРОВЕРКА CRYPTO ====================
@@ -5577,76 +5565,54 @@ async def platega_checker():
         await asyncio.sleep(10)
 
 
-# ==================== СКАНЕР ПОТЕРЯННЫХ ПОДАРКОВ ====================
+# ==================== РЕЗЕРВНАЯ ПРОВЕРКА УВЕДОМЛЕНИЙ ====================
+_star_notice_peers = {}
+
+
 async def _scan_one_star_client(client, last_ids: dict):
+    peer = await _star_notice_peer(client)
     key = id(client)
-    last_id = last_ids.get(key, 0)
-    if not last_id:
-        try:
-            async for m in client.iter_messages("me", limit=1):
-                last_id = m.id
-        except Exception as e:
-            logger.error(f"scanner init error: {e}")
+    last_id = last_ids.get(key)
+    if last_id is None:
+        # После перезапуска проверяем недавние сообщения; БД исключает повторную оплату.
+        cutoff = time.time() - 86400
+        recent = []
+        async for message in client.iter_messages(peer):
+            if message.date.timestamp() < cutoff:
+                break
+            recent.append(message)
+        for message in reversed(recent):
+            await process_star_notice(client, message, "scanner")
+            last_ids[key] = message.id
+        if not recent:
             last_ids[key] = 0
-            return
-    try:
-        async for msg in client.iter_messages("me", limit=30, min_id=last_id, reverse=True):
-            last_id = max(last_id, msg.id)
-            action = getattr(msg, "action", None)
-            if not action:
-                continue
-            stars = _extract_stars(action)
-            if stars > 0:
-                logger.info(f"[scanner] action={type(action).__name__} stars={stars}")
-                await process_gift_stars(stars, source="scanner")
-    except Exception as e:
-        logger.error(f"star_gift_scanner error: {e}")
-    last_ids[key] = last_id
+    else:
+        async for message in client.iter_messages(peer, min_id=last_id, reverse=True):
+            await process_star_notice(client, message, "scanner")
+            last_ids[key] = message.id
 
 
-async def star_gift_scanner():
-    """Раз в минуту сканирует Saved Messages всех Stars-аккаунтов."""
+async def star_purchase_scanner():
     last_ids = {}
     while True:
-        try:
-            await asyncio.sleep(60)
-            for client in list(star_clients):
+        for client in list(star_clients):
+            try:
                 await _scan_one_star_client(client, last_ids)
-        except Exception as e:
-            logger.error(f"star_gift_scanner error: {e}")
+            except Exception:
+                logger.exception("Ошибка резервной проверки Stars")
+        await asyncio.sleep(30)
 
 
 def _bind_star_handlers(client, label: str):
     @client.on(events.NewMessage(incoming=True))
-    async def _on_new(event, _label=label):
+    async def _on_new(event):
         try:
-            msg = event.message
-            if not msg:
+            # Сначала отбрасываем личные чаты, которые не принадлежат боту уведомлений.
+            if not event.is_private:
                 return
-            action = getattr(msg, "action", None)
-            if action is None:
-                return
-            stars = _extract_stars(action)
-            if stars > 0:
-                await process_gift_stars(stars, source=f"{_label}/{type(action).__name__}")
-        except Exception as e:
-            logger.error(f"extra star handler error: {e}", exc_info=True)
-
-    @client.on(events.Raw)
-    async def _on_raw(event, _label=label):
-        try:
-            from telethon.tl.types import UpdateNewMessage, UpdateNewChannelMessage
-            if not isinstance(event, (UpdateNewMessage, UpdateNewChannelMessage)):
-                return
-            msg = getattr(event, "message", None)
-            action = getattr(msg, "action", None) if msg else None
-            if not action:
-                return
-            stars = _extract_stars(action)
-            if stars > 0:
-                await process_gift_stars(stars, source=f"{_label}/raw")
+            await process_star_notice(client, event.message, label)
         except Exception:
-            pass
+            logger.exception("Ошибка обработки уведомления Stars (%s)", label)
 
 
 async def start_star_session(session_string: str, label: str):
@@ -6282,6 +6248,7 @@ async def pp_save(message: Message, state: FSMContext):
 # ==================== MAIN ====================
 async def main():
     # Запускаем Telethon
+    _bind_star_handlers(telethon_client, "main")
     await telethon_client.start()
     me = await telethon_client.get_me()
     logger.info(f"Telethon запущен как: {me.first_name} (@{me.username}) id={me.id}")
@@ -6290,7 +6257,7 @@ async def main():
     # Фоновые задачи
     asyncio.create_task(crypto_checker())
     asyncio.create_task(platega_checker())
-    asyncio.create_task(star_gift_scanner())
+    asyncio.create_task(star_purchase_scanner())
     asyncio.create_task(scheduled_reviews_worker())
 
     # chat_member не приходит по умолчанию — без него ссылку не отозвать после входа
