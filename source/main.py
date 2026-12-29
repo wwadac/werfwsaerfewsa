@@ -30,7 +30,7 @@ from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 
 # ==================== НАСТРОЙКИ ====================
-BOT_TOKEN = os.getenv("BOT_TOKEN") or '9106492375:AAEM6PmK5uKgCW8CaqLg8yRDQiwc_DDqh90'
+BOT_TOKEN = os.getenv("BOT_TOKEN") or '9106492375:AAEPum0-BR8IpqWQTLM7g0xKLWgFUffDeWE'
 MINI_APP_URL = os.getenv("MINI_APP_URL") or "https://awsdawdoiad.bothost.tech"
 ADMIN_IDS = [6893832048]
 MAIN_CHANNEL_ID = -1003800011531  # Канал для отзывов
